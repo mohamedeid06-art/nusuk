@@ -3,6 +3,7 @@ __pycache__/
 *$py.class
 active_queue.json
 .vscode/
+pyrefly.toml
 nusuk_engine.log*
 nusuk_state.json*
 fail_shots/

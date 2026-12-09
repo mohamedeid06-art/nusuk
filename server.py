@@ -10,6 +10,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -17,7 +18,7 @@ from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     from dotenv import load_dotenv
@@ -109,11 +110,46 @@ ADB_EXE = os.path.join(LDPLAYER_PATH, "adb.exe")
 if os.path.isfile(ADB_EXE) and not os.getenv("ADBUTILS_ADB_PATH"):
     os.environ["ADBUTILS_ADB_PATH"] = ADB_EXE
 
-import uiautomator2 as u2
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+
+def _reexec_with_valid_python_if_needed() -> None:
+    """لو تم تشغيل السيرفر بنسخة python ليس بها المكتبات (مثل msys64)، نعيد التشغيل تلقائياً بنسخة Python الأساسية"""
+    if __name__ != "__main__" or os.getenv("_NUSUK_PY_REEXEC") == "1":
+        return
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    search_globs = [
+        os.path.join(local_app, "Python", "pythoncore-*", "python.exe"),
+        os.path.join(local_app, "Python", "bin", "python.exe"),
+        os.path.join(local_app, "Programs", "Python", "Python*", "python.exe"),
+        r"C:\Python3*\python.exe",
+    ]
+    import glob as _glob
+    cur_exe = os.path.normcase(os.path.abspath(sys.executable))
+    for pattern in search_globs:
+        for cand in sorted(_glob.glob(pattern), reverse=True):
+            cand_abs = os.path.abspath(cand)
+            if not os.path.isfile(cand_abs) or os.path.normcase(cand_abs) == cur_exe:
+                continue
+            chk = subprocess.run(
+                [cand_abs, "-c", "import uiautomator2, fastapi, uvicorn"],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            if chk.returncode == 0:
+                env = os.environ.copy()
+                env["_NUSUK_PY_REEXEC"] = "1"
+                sys.exit(subprocess.call([cand_abs, os.path.abspath(__file__), *sys.argv[1:]], env=env))
+
+
+try:
+    import uiautomator2 as u2
+    from fastapi import FastAPI
+    from fastapi.middleware.cors import CORSMiddleware
+    from fastapi.staticfiles import StaticFiles
+    from pydantic import BaseModel
+except ModuleNotFoundError:
+    _reexec_with_valid_python_if_needed()
+    raise
 
 # ==========================================
 # الإعدادات العامة
@@ -304,9 +340,36 @@ def save_state():
             log.error("فشل حفظ الحالة: %s", e)
 
 
+_LIVE_STEP: Dict[str, Any] = {
+    "step": 0,
+    "key": "idle",
+    "label": "في وضع الاستعداد",
+    "emu": "",
+    "pilgrim": "",
+    "updated_at": 0.0,
+}
+
+
+def set_live_step(step: int, key: str, label: str, emu_key: str = "", pilgrim: str = "") -> None:
+    with _state_lock:
+        _LIVE_STEP["step"] = step
+        _LIVE_STEP["key"] = key
+        _LIVE_STEP["label"] = label
+        if emu_key:
+            _LIVE_STEP["emu"] = emu_key
+        elif step == 0:
+            _LIVE_STEP["emu"] = ""
+        if pilgrim:
+            _LIVE_STEP["pilgrim"] = pilgrim
+        elif step == 0:
+            _LIVE_STEP["pilgrim"] = ""
+        _LIVE_STEP["updated_at"] = time.time()
+
+
 def reset_group():
     with _state_lock:
         STATE["group"] = _default_group()
+    set_live_step(0, "idle", "في وضع الاستعداد")
     save_state()
 
 
@@ -342,7 +405,7 @@ _devices_lock = threading.RLock()
 
 def _resolve_adb_tcp_port(serial: str) -> Optional[int]:
     """استنتاج منفذ ADB TCP المقابل للـ serial (مثل emulator-5594 -> 5595 و emulator-5596 -> 5597)"""
-    s = str(serial or "").strip()
+    s = (serial or "").strip()
     m_tcp = re.match(r"^[^:]+:(\d+)$", s)
     if m_tcp:
         return int(m_tcp.group(1))
@@ -362,7 +425,7 @@ def _is_tcp_port_open(host: str, port: int, timeout: float = 0.6) -> bool:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(timeout)
     try:
-        return sock.connect_ex((host, int(port))) == 0
+        return sock.connect_ex((host, port)) == 0
     except Exception:
         return False
     finally:
@@ -543,7 +606,7 @@ def get_sorted_edits(dev):
 
 def safe_set_text(dev, el, value: str, mult: float = 1.0, is_password: bool = False):
     """كتابة نص في خانة EditText بموثوقية عالية مع تحقق واحتياط send_keys لو فشل set_text في Compose"""
-    text_val = str(value)
+    text_val = value if isinstance(value, str) else str(value)
     wrote = False
     try:
         el.set_text(text_val)
@@ -852,7 +915,7 @@ def is_on_otp_screen(dev, xml_str: str = "") -> bool:
 
 def enter_otp_code(dev, otp: str, fallback_x: int = 160, fallback_y: int = 458, mult: float = 1.0):
     """كتابة كود الـ OTP في أول خانة (أقصى اليسار) بدقة مع إعادة محاولة لو لم يُقبل الإدخال الأول"""
-    clean_otp = re.sub(r"\D", "", normalize_arabic_digits(str(otp)))
+    clean_otp = re.sub(r"\D", "", normalize_arabic_digits(otp))
     if not clean_otp:
         raise FlowError("كود OTP غير صالح أو فارغ")
 
@@ -1129,13 +1192,14 @@ def message_text(msg) -> str:
         if ctype not in ("text/plain", "text/html"):
             continue
         payload = part.get_payload(decode=True)
-        if payload is None:
+        if not isinstance(payload, (bytes, bytearray)):
             continue
         charset = part.get_content_charset() or "utf-8"
+        raw_bytes = bytes(payload)
         try:
-            text = payload.decode(charset, errors="ignore")
+            text = raw_bytes.decode(charset, errors="ignore")
         except LookupError:
-            text = payload.decode("utf-8", errors="ignore")
+            text = raw_bytes.decode("utf-8", errors="ignore")
         if ctype == "text/html":
             text = _html_to_text(text)
         texts.append(text)
@@ -1151,7 +1215,10 @@ def _decode_header(raw) -> str:
 
 def _msg_timestamp(msg) -> Optional[float]:
     try:
-        dt = email.utils.parsedate_to_datetime(msg.get("Date"))
+        date_hdr = msg.get("Date")
+        if not date_hdr:
+            return None
+        dt = email.utils.parsedate_to_datetime(str(date_hdr))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.timestamp()
@@ -1191,8 +1258,12 @@ def fetch_nusuk_otp(client_email: str, client_pass: str, timeout: int = 55, sent
                     status, data = mail.fetch(mid, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])")
                     if status != "OK" or not data or not isinstance(data[0], tuple):
                         continue
-                    head = email.message_from_bytes(data[0][1])
-                    msgid = (head.get("Message-ID") or "").strip() or mid.decode(errors="ignore")
+                    hdr_bytes = data[0][1]
+                    if not isinstance(hdr_bytes, bytes):
+                        continue
+                    head = email.message_from_bytes(hdr_bytes)
+                    mid_str = mid.decode(errors="ignore") if isinstance(mid, (bytes, bytearray)) else str(mid)
+                    msgid = (head.get("Message-ID") or "").strip() or mid_str
                     key = f"{client_email}|{msgid}"
                     with _otp_lock:
                         already_used = key in _used_otp_ids
@@ -1206,7 +1277,10 @@ def fetch_nusuk_otp(client_email: str, client_pass: str, timeout: int = 55, sent
                     status, data = mail.fetch(mid, "(BODY.PEEK[])")
                     if status != "OK" or not data or not isinstance(data[0], tuple):
                         continue
-                    msg = email.message_from_bytes(data[0][1])
+                    msg_bytes = data[0][1]
+                    if not isinstance(msg_bytes, bytes):
+                        continue
+                    msg = email.message_from_bytes(msg_bytes)
                     sender = (msg.get("From") or "").lower()
                     subject = _decode_header(msg.get("Subject")).lower()
                     body = message_text(msg)
@@ -2266,12 +2340,12 @@ def _format_permit_appointment(date_str: str, time_str: str) -> str:
     return "غير محدد"
 
 
-def _extract_ordered_permit_nodes(xml_str: str) -> list:
+def _extract_ordered_permit_nodes(xml_str: str) -> List[Tuple[int, Optional[int], str]]:
     """
     قراءة نصوص شاشة (طلباتي -> المواعيد) بترتيب بصري من الأعلى للأسفل ومن اليمين لليسار داخل نفس السطر
     بحيث لا يضيع أي عنصر في Jetpack Compose (مثل شارة 'لم يقم المستخدم بالتأكيد' على يسار 'رقم الحجز' أو الوقت على يسار التاريخ).
     """
-    all_items = []
+    all_items: List[Tuple[int, Optional[int], str]] = []
     bounds_re = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
     for page_idx, chunk in enumerate((xml_str or "").split("\n<!--NEXT_PAGE-->\n")):
         chunk = chunk.strip()
@@ -2282,15 +2356,15 @@ def _extract_ordered_permit_nodes(xml_str: str) -> list:
         except Exception:
             continue
 
-        raw_entries = []
-        has_any_bounds = False
+        with_b: List[Tuple[int, int, int, int, str]] = []
+        without_b: List[Tuple[int, int, str]] = []
         seen_in_chunk = set()
         for seq_idx, n in enumerate(root.iter()):
             t_attr = (n.attrib.get("text") or "").strip()
             d_attr = (n.attrib.get("content-desc") or "").strip()
             b_attr = (n.attrib.get("bounds") or "").strip()
 
-            candidates = []
+            candidates: List[str] = []
             if t_attr:
                 candidates.append(t_attr)
             if d_attr and d_attr != t_attr:
@@ -2298,13 +2372,14 @@ def _extract_ordered_permit_nodes(xml_str: str) -> list:
             if not candidates:
                 continue
 
-            cy, cx = None, None
+            has_b = False
+            cx_val, cy_val = 0, 0
             bm = bounds_re.match(b_attr)
             if bm:
-                has_any_bounds = True
+                has_b = True
                 x1, y1, x2, y2 = int(bm.group(1)), int(bm.group(2)), int(bm.group(3)), int(bm.group(4))
-                cx = (x1 + x2) // 2
-                cy = (y1 + y2) // 2
+                cx_val = (x1 + x2) // 2
+                cy_val = (y1 + y2) // 2
 
             for raw_txt in candidates:
                 for sub_idx, line in enumerate(raw_txt.splitlines()):
@@ -2315,30 +2390,29 @@ def _extract_ordered_permit_nodes(xml_str: str) -> list:
                     if dedup_key in seen_in_chunk:
                         continue
                     seen_in_chunk.add(dedup_key)
-                    line_cy = (cy + sub_idx * 2) if cy is not None else None
-                    raw_entries.append((line_cy, cx, seq_idx, sub_idx, line_s))
+                    if has_b:
+                        with_b.append((cy_val + sub_idx * 2, cx_val, seq_idx, sub_idx, line_s))
+                    else:
+                        without_b.append((seq_idx, sub_idx, line_s))
 
-        if has_any_bounds:
-            with_b = [e for e in raw_entries if e[0] is not None]
-            without_b = [e for e in raw_entries if e[0] is None]
-            with_b.sort(key=lambda e: (e[0], -(e[1] or 0), e[2], e[3]))
+        if with_b:
+            with_b.sort(key=lambda e: (e[0], -e[1], e[2], e[3]))
             # تجميع العناصر التي تقع على نفس السطر الأفقي (فرق Y <= 36px) وترتيبها من اليمين لليسار (-cx)
-            grouped_rows = []
+            grouped_rows: List[List[Tuple[int, int, int, int, str]]] = []
             for entry in with_b:
                 if not grouped_rows or abs(entry[0] - grouped_rows[-1][0][0]) > 36:
                     grouped_rows.append([entry])
                 else:
                     grouped_rows[-1].append(entry)
-            ordered = []
             for row in grouped_rows:
-                row.sort(key=lambda e: (-(e[1] or 0), e[2], e[3]))
-                ordered.extend(row)
-            ordered.extend(without_b)
+                row.sort(key=lambda e: (-e[1], e[2], e[3]))
+                for e in row:
+                    all_items.append((page_idx, e[0], e[4]))
+            for e_nb in without_b:
+                all_items.append((page_idx, None, e_nb[2]))
         else:
-            ordered = raw_entries
-
-        for e in ordered:
-            all_items.append((page_idx, e[0], e[4]))
+            for e_nb in without_b:
+                all_items.append((page_idx, None, e_nb[2]))
     return all_items
 
 
@@ -2358,13 +2432,13 @@ def evaluate_rawdah_permits_from_xml(xml_str: str) -> Tuple[bool, str, dict]:
 
     ordered_nodes = _extract_ordered_permit_nodes(xml_str)
 
-    permits = []
+    permits: List[Dict[str, Any]] = []
     seen_keys = set()
-    curr = None
+    curr: Optional[Dict[str, Any]] = None
     pending_status = ""
-    pending_status_cy = None
+    pending_status_cy: Optional[int] = None
 
-    def _finalize_card(card: Optional[dict]):
+    def _finalize_card(card: Optional[Dict[str, Any]]):
         if not card:
             return
         if not (card.get("type") or card.get("status") or card.get("date") or card.get("reservation_id")):
@@ -2541,12 +2615,13 @@ def evaluate_rawdah_permits_from_xml(xml_str: str) -> Tuple[bool, str, dict]:
 
     # 2. فحص التصاريح السابقة المستخدمة / المنتهية فعلياً (مع استثناء "ملغى من قبل المستخدم" تماماً!)
     used_rawdah_all = [p for p in rawdah_permits if _is_used_or_expired_permit_status(p.get("status", ""))]
-    used_rawdah_dated = [p for p in used_rawdah_all if p.get("date")]
+    used_rawdah_dated = [p for p in used_rawdah_all if isinstance(p.get("date"), datetime)]
     now = datetime.now()
     if used_rawdah_dated:
         latest = max(used_rawdah_dated, key=lambda x: x["date"])
-        days_passed = (now - latest["date"]).days
-        date_disp = latest.get("date_str") or str(latest["date"].date())
+        latest_dt: datetime = latest["date"]
+        days_passed = (now - latest_dt).days
+        date_disp = latest.get("date_str") or str(latest_dt.date())
         if days_passed >= 365:
             reason = f"ينفع - عدى أكثر من سنة ({days_passed} يوم) على آخر تصريح روضة بتاريخ {date_disp}"
             return True, reason, {"status": latest.get("status"), "date": date_disp, "days_passed": days_passed, "type": latest.get("type"), "unconfirmed": False, "cancelled": False}
@@ -2595,6 +2670,7 @@ def run_account_recovery_flow(dev, req, role: str, comp_num: int, emu_key: str, 
 
     label = EMUS[emu_key]["label"]
     log.info(f"🔄 [{label}] بدء مسار استرجاع الحساب للمعتمر: {passport_val} / {visa_val}...")
+    set_live_step(1, "account", "بدء استرجاع الحساب وفتح شاشة الزوار", emu_key, passport_val)
 
     # 1. الانتقال لشاشة استعد حسابك
     dump = safe_dump_hierarchy(dev)
@@ -2682,6 +2758,7 @@ def run_account_recovery_flow(dev, req, role: str, comp_num: int, emu_key: str, 
         raise FlowError("تعذر فتح قائمة اختيار الدولة في مسار استرجاع الحساب")
 
     # 3. اختيار الجنسية (القائمة الجديدة: صف 1 عند 246، مصر عند 323، تأكيد الاختيار عند 559, 1822)
+    set_live_step(3, "docs", "إدخال الجنسية والجواز ورقم التأشيرة", emu_key, passport_val)
     select_and_confirm_nationality(dev, raw_nat, default_nat_y, mult=mult, confirm_fallback_y=1822)
 
     # 4. إدخال الجواز ورقم التأشيرة (رقم التأشيرة محدد افتراضياً على اليمين؛ نتحقق دون النقر على رقم الحدود)
@@ -2789,6 +2866,7 @@ def run_account_recovery_flow(dev, req, role: str, comp_num: int, emu_key: str, 
         raise FlowError(f"لم تظهر شاشة رمز التحقق (OTP) بعد تأكيد البريد{(': ' + err) if err else ''}")
 
     # 6. استلام كود OTP
+    set_live_step(2, "otp", "انتظار وإدخال كود التحقق OTP من البريد", emu_key, passport_val)
     log.info(f"[{label}] انتظار كود الـ OTP لاسترجاع الحساب من {req.client_email}...")
     otp = fetch_nusuk_otp(req.client_email.strip(), req.client_pass, timeout=55, sent_after=otp_sent_at)
     if not otp:
@@ -2847,6 +2925,7 @@ def run_account_recovery_flow(dev, req, role: str, comp_num: int, emu_key: str, 
     log.info(f"[{label}] تم استرجاع البروفايل: {pname} | ID: {nid}")
 
     # 8. فتح شاشة "التصاريح السارية" مع التحقق الفعلي من فتحها (والتمرير التلقائي لو كانت أسفل الشاشة)
+    set_live_step(4, "rawdah", f"فحص تصاريح ومواعيد الروضة ({pname})", emu_key, pname)
     permits_xml = open_active_permits_screen(dev, mult=mult, expect_complete_sheet=False)
 
     # لو يوجد تصاريح في القائمة، نمرر لأسفل مرة واحدة للتقاط أي تصاريح روضة إضافية خارج الإطار
@@ -2889,6 +2968,7 @@ def run_account_recovery_flow(dev, req, role: str, comp_num: int, emu_key: str, 
 
     # الحساب مؤهل ("ينفع")!
     log.info(f"✅ [{label}] الحساب مؤهل ({reason}) -> تنفيذ التوزيع...")
+    set_live_step(5, "link", f"ربط المعتمر بالمجموعة ({pname})", emu_key, pname)
 
     if role == "leader":
         ensure_leader_on_friends_page(dev, mult=mult)
@@ -3000,6 +3080,10 @@ def get_status():
         counters = dict(STATE["counters"])
         health = copy.deepcopy(STATE["health"])
         speed_mult = STATE.get("speed_multiplier", 1.0)
+        live_step = dict(_LIVE_STEP)
+    is_busy = OP_LOCK.locked()
+    if not is_busy and live_step.get("step", 0) != 0:
+        live_step = {"step": 0, "key": "idle", "label": "في وضع الاستعداد", "emu": "", "pilgrim": "", "updated_at": live_step.get("updated_at", 0.0)}
     next_role = "companion" if group["leader_active"] else "leader"
     next_emu = (
         f"المحاكي الثاني (مرافق رقم {len(group['companions']) + 1})"
@@ -3007,7 +3091,8 @@ def get_status():
     )
     return {
         "status": "ready",
-        "busy": OP_LOCK.locked(),
+        "busy": is_busy,
+        "live_step": live_step,
         "emu1_counter": counters["emu1"],
         "emu2_counter": counters["emu2"],
         "leader_active": group["leader_active"],
@@ -3049,7 +3134,7 @@ def health_check():
             h = dict(STATE["health"][key])
             counter = STATE["counters"][key]
         adb_port = _resolve_adb_tcp_port(emu["serial"])
-        item = {
+        item: Dict[str, Any] = {
             "label": emu["label"], "serial": emu["serial"], "index": emu["index"],
             "adb_port": adb_port,
             "counter": counter, "healthy": h["ok"], "reason": h["reason"], "connected": None,
@@ -3076,6 +3161,20 @@ def health_check():
         result["emulators"][key] = item
     result["ok"] = all_ok
     return result
+
+
+@app.get("/api/capture-screenshot")
+@app.post("/api/capture-screenshot")
+def capture_screenshot_api(emu_key: str = "emu1", tag: str = "manual"):
+    if emu_key not in EMUS:
+        return {"success": False, "screenshot": None, "error": "اسم المحاكي غير صحيح"}
+    safe_tag = re.sub(r"[^A-Za-z0-9_-]", "_", tag or "manual")[:40] or "manual"
+    try:
+        dev = get_device(EMUS[emu_key]["serial"], timeout=6)
+        shot = save_failure_artifacts(dev, f"{emu_key}_{safe_tag}")
+        return {"success": bool(shot), "screenshot": shot}
+    except Exception as e:
+        return {"success": False, "screenshot": None, "error": str(e)}
 
 
 @app.post("/api/reset-state")
@@ -3212,8 +3311,8 @@ def recover_account_api(req: RegisterRequest):
         if not got:
             return BUSY_RESPONSE
         ctx, err_resp = _validate_and_resolve_request(req)
-        if err_resp is not None:
-            return err_resp
+        if err_resp is not None or ctx is None:
+            return err_resp or {"success": False, "status": "invalid_input", "error": "طلب غير صالح"}
         dev = None
         emu_key = ctx["emu_key"]
         role = ctx["role"]
@@ -3234,8 +3333,8 @@ def recover_account_api(req: RegisterRequest):
 def _run_register(req: RegisterRequest) -> dict:
     dummy_name = "Ab"
     ctx, err_resp = _validate_and_resolve_request(req)
-    if err_resp is not None:
-        return err_resp
+    if err_resp is not None or ctx is None:
+        return err_resp or {"success": False, "status": "invalid_input", "error": "طلب غير صالح"}
 
     p = ctx["p"]
     email_val = ctx["email_val"]
@@ -3254,6 +3353,7 @@ def _run_register(req: RegisterRequest) -> dict:
 
     log.info("=" * 55)
     log.info(f"بدء تسجيل على [{label}] (السرعة: {mult}x) | الجواز: {passport_val} | التأشيرة: {visa_val}")
+    set_live_step(1, "account", f"فتح شاشة إنشاء الحساب ({passport_val})", emu_key, passport_val)
 
     try:
         if not force_clean_login_state(dev, emu_key):
@@ -3314,6 +3414,7 @@ def _run_register(req: RegisterRequest) -> dict:
             raise FlowError(f"لم تظهر شاشة رمز التحقق (OTP) بعد التسجيل{(': ' + err) if err else ''}")
 
         # 3. استلام وإدخال كود OTP
+        set_live_step(2, "otp", f"انتظار وإدخال كود OTP ({passport_val})", emu_key, passport_val)
         otp = fetch_nusuk_otp(req.client_email.strip(), req.client_pass, timeout=55, sent_after=otp_sent_at)
         if not otp:
             raise FlowError("لم يتم استلام كود OTP")
@@ -3332,6 +3433,7 @@ def _run_register(req: RegisterRequest) -> dict:
         smart_sleep(1.3, mult)
 
         # 6. اختيار زائر دولي / كافة الزوار (540, 852)
+        set_live_step(3, "docs", f"إدخال الجنسية والجواز والتأشيرة ({passport_val})", emu_key, passport_val)
         dump_id_type = safe_dump_hierarchy(dev)
         if not click_text_in_xml(dev, dump_id_type, ("كافة الزوار", "زائر دولي", "International"), min_y=700, max_y=1050):
             dev.click(540, 852)
@@ -3340,7 +3442,7 @@ def _run_register(req: RegisterRequest) -> dict:
 
         # 7. اختيار الجنسية (الشاشة الموحدة الجديدة: قائمة الدولة عند 540, 457)
         raw_nat = str(req.nationality or req.nationality_text or req.search_text or p.get("nationality") or "مصر").strip()
-        default_nat_y = int(req.nationality_y or req.option_y or req.choice_y or 323)
+        default_nat_y = req.nationality_y or req.option_y or req.choice_y or 323
 
         dev.click(540, 457)
         if not wait_country_picker_open(dev, timeout=4.5 * mult):
@@ -3458,6 +3560,7 @@ def _run_register(req: RegisterRequest) -> dict:
         # ====================================================
         # الرئيسي أو المرافق
         # ====================================================
+        set_live_step(5, "link", f"استخراج Nusuk ID وربط المجموعة ({passport_val})", emu_key, passport_val)
         if role == "leader":
             leader_id, leader_name = reach_profile_and_extract_id(dev, mult=mult)
             if not leader_id:
